@@ -5,6 +5,18 @@ on:
 
 permissions:
   contents: write
+  actions: read
+
+env:
+  VERSION: 1.1.1
+  # SignPath Foundation (free code signing for open source).
+  # Configure once the project is approved:
+  #   secret   SIGNPATH_API_TOKEN            - API token of the CI user in SignPath
+  #   variable SIGNPATH_ORGANIZATION_ID      - organization id from SignPath
+  #   variable SIGNPATH_PROJECT_SLUG         - default: pomoc-rolas
+  #   variable SIGNPATH_SIGNING_POLICY_SLUG  - default: release-signing
+  # Without the token the release is published unsigned, as before.
+  SIGNPATH_ENABLED: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
 
 jobs:
   release:
@@ -14,26 +26,71 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.14.1
+
       - name: Build production binary
         env:
           ROLAS_ACCESS_PASSWORD: ${{ secrets.ROLAS_ACCESS_PASSWORD }}
           ROLAS_REPEATER_HOST: ${{ secrets.ROLAS_REPEATER_HOST }}
           ROLAS_REPEATER_PORT: ${{ secrets.ROLAS_REPEATER_PORT }}
         run: bash ./build.sh
+
+      - name: Upload unsigned binary
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pomoc-Rolas-${{ env.VERSION }}-unsigned
+          path: dist/Pomoc-Rolas-${{ env.VERSION }}.exe
+          if-no-files-found: error
+
+      - name: Sign with SignPath Foundation
+        if: env.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'pomoc-rolas' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Use signed binary
+        if: env.SIGNPATH_ENABLED == 'true'
+        run: |
+          signed=$(find signed -iname '*.exe' | head -n1)
+          if [ -z "$signed" ]; then echo "::error::SignPath returned no .exe"; ls -R signed; exit 1; fi
+          cp "$signed" "dist/Pomoc-Rolas-${VERSION}.exe"
+          (cd dist && sha256sum "Pomoc-Rolas-${VERSION}.exe" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          echo "SIGNED_NOTE=Plik .exe jest podpisany cyfrowo (SignPath Foundation)." >> "$GITHUB_ENV"
+
+      - name: Unsigned notice
+        if: env.SIGNPATH_ENABLED != 'true'
+        run: |
+          echo "::warning::SignPath is not configured - publishing an UNSIGNED binary"
+          echo "SIGNED_NOTE=Wydanie oczekuje na akceptację i podpis SignPath Foundation." >> "$GITHUB_ENV"
+
       - name: Build release package
         run: |
           mkdir package
-          cp dist/Pomoc-Rolas-1.1.1.exe package/
+          cp "dist/Pomoc-Rolas-${VERSION}.exe" package/
           cp dist/SHA256SUMS.txt LICENSE-GPL-3.0.txt README.md THIRD_PARTY_NOTICES.txt package/
           cd package
-          zip -9 ../Pomoc-Rolas-1.1.1.zip ./*
-      - name: Publish unsigned release
+          zip -9 "../Pomoc-Rolas-${VERSION}.zip" ./*
+
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1.1.1 \
-            dist/Pomoc-Rolas-1.1.1.exe \
-            Pomoc-Rolas-1.1.1.zip \
-            dist/SHA256SUMS.txt \
-            --title "Pomoc Rolas 1.1.1" \
-            --notes $'Dodano opcjonalny stały dostęp: usługę uruchamianą z Windows, zachowanie tego samego ID po restarcie oraz ikonę obok zegara.\n\n## Code signing policy\n\nFree code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).\n\nSzczegóły ról i prywatności opisano w [README](https://github.com/rolaselectronics/pomoc-rolas#code-signing-policy). Wydanie oczekuje na akceptację i podpis SignPath Foundation.'
+          notes=$'Dodano opcjonalny stały dostęp: usługę uruchamianą z Windows, zachowanie tego samego ID po restarcie oraz ikonę obok zegara.\n\n## Code signing policy\n\nFree code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).\n\nSzczegóły ról i prywatności opisano w [README](https://github.com/rolaselectronics/pomoc-rolas#code-signing-policy). '"$SIGNED_NOTE"
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            # re-running replaces the files, e.g. unsigned -> signed
+            gh release upload "v${VERSION}" "dist/Pomoc-Rolas-${VERSION}.exe" "Pomoc-Rolas-${VERSION}.zip" dist/SHA256SUMS.txt --clobber
+            gh release edit "v${VERSION}" --notes "$notes"
+          else
+            gh release create "v${VERSION}" \
+              "dist/Pomoc-Rolas-${VERSION}.exe" \
+              "Pomoc-Rolas-${VERSION}.zip" \
+              dist/SHA256SUMS.txt \
+              --title "Pomoc Rolas ${VERSION}" \
+              --notes "$notes"
+          fi
