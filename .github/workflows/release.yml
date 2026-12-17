@@ -1,11 +1,11 @@
-name: Release
+name: Release (prywatny)
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
+  actions: write   # needed to delete the temporary unsigned artifact
 
 env:
   VERSION: 1.1.1
@@ -34,13 +34,17 @@ jobs:
           ROLAS_REPEATER_PORT: ${{ secrets.ROLAS_REPEATER_PORT }}
         run: bash ./build.sh
 
-      - name: Upload unsigned binary
+      # SignPath only accepts GitHub artifacts. In a public repository an artifact can be
+      # downloaded by any signed-in GitHub user, so it exists only while signing runs.
+      - name: Upload unsigned binary (for SignPath only)
         id: upload-unsigned
+        if: env.SIGNPATH_ENABLED == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: Pomoc-Rolas-${{ env.VERSION }}-unsigned
           path: dist/Pomoc-Rolas-${{ env.VERSION }}.exe
           if-no-files-found: error
+          retention-days: 1
 
       - name: Sign with SignPath Foundation
         if: env.SIGNPATH_ENABLED == 'true'
@@ -74,23 +78,33 @@ jobs:
           mkdir package
           cp "dist/Pomoc-Rolas-${VERSION}.exe" package/
           cp dist/SHA256SUMS.txt LICENSE-GPL-3.0.txt README.md THIRD_PARTY_NOTICES.txt package/
-          cd package
-          zip -9 "../Pomoc-Rolas-${VERSION}.zip" ./*
 
-      - name: Publish release
+      # The .exe contains the repeater address and the access password: it is never
+      # published in Releases, only uploaded inside an encrypted 7z archive.
+      - name: Encrypt package
         env:
-          GH_TOKEN: ${{ github.token }}
+          ROLAS_DOWNLOAD_PASSWORD: ${{ secrets.ROLAS_DOWNLOAD_PASSWORD }}
         run: |
-          notes=$'Dodano opcjonalny stały dostęp: usługę uruchamianą z Windows, zachowanie tego samego ID po restarcie oraz ikonę obok zegara.\n\n## Code signing policy\n\nFree code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).\n\nSzczegóły ról i prywatności opisano w [README](https://github.com/rolaselectronics/pomoc-rolas#code-signing-policy). '"$SIGNED_NOTE"
-          if gh release view "v${VERSION}" >/dev/null 2>&1; then
-            # re-running replaces the files, e.g. unsigned -> signed
-            gh release upload "v${VERSION}" "dist/Pomoc-Rolas-${VERSION}.exe" "Pomoc-Rolas-${VERSION}.zip" dist/SHA256SUMS.txt --clobber
-            gh release edit "v${VERSION}" --notes "$notes"
-          else
-            gh release create "v${VERSION}" \
-              "dist/Pomoc-Rolas-${VERSION}.exe" \
-              "Pomoc-Rolas-${VERSION}.zip" \
-              dist/SHA256SUMS.txt \
-              --title "Pomoc Rolas ${VERSION}" \
-              --notes "$notes"
+          if [ -z "$ROLAS_DOWNLOAD_PASSWORD" ]; then
+            echo "::error::Brak sekretu ROLAS_DOWNLOAD_PASSWORD - plik .exe z haslem nie zostanie udostepniony bez szyfrowania"
+            exit 1
           fi
+          command -v 7z >/dev/null || sudo apt-get install -y -qq p7zip-full
+          mkdir -p private
+          (cd package && 7z a -t7z -mhe=on -p"$ROLAS_DOWNLOAD_PASSWORD" "../private/Pomoc-Rolas-${VERSION}.7z" ./* >/dev/null)
+          ls -la private
+          echo "$SIGNED_NOTE"
+
+      - name: Upload encrypted package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pomoc-Rolas-${{ env.VERSION }}-zaszyfrowany
+          path: private/*.7z
+          retention-days: 30
+
+      # the unsigned plain artifact uploaded for SignPath is not needed any more
+      - name: Delete plain unsigned artifact
+        if: always() && env.SIGNPATH_ENABLED == 'true'
+        uses: geekyeggo/delete-artifact@v5
+        with:
+          name: Pomoc-Rolas-${{ env.VERSION }}-unsigned
